@@ -6,6 +6,9 @@
 //   /dev/videoN     USB-камера або v4l2loopback (Linux)
 //   file:шлях.mp4   відеофайл по колу
 //   gst:<pipeline>  GStreamer-конвеєр (для CSI-камер Pi, див. README у відповіді)
+//   dahua:IP[:порт][/main]  камера Dahua (за замовчуванням додатковий потік sub,
+//                   логін/пароль беруться зі змінних DAHUA_USER і DAHUA_PASS)
+//   rtsp://...      довільна RTSP-адреса
 //   0, 1, 2 ...     індекс камери (зручно на Windows)
 //
 // Збірка:  g++ -O2 -std=c++17 multicam.cpp -o multicam $(pkg-config --cflags --libs opencv4) -pthread
@@ -18,10 +21,14 @@
 #include <opencv2/opencv.hpp>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <stdexcept>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,7 +45,52 @@ struct Options {
     bool headless = false;
     double duration = 0;
     std::string snapshot;
+    std::string configFile;
 };
+
+// ---- допоміжні функції для RTSP / Dahua --------------------------------------
+// У плитці показуємо лише хост, без логіна і пароля
+static std::string displayName(const std::string& spec) {
+    if (spec.rfind("rtsp://", 0) == 0) {
+        size_t at = spec.find('@');
+        size_t start = (at == std::string::npos) ? 7 : at + 1;
+        size_t end = spec.find_first_of("/?", start);
+        return "rtsp " + spec.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    }
+    return spec;
+}
+
+static std::string urlEncode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+// dahua:192.168.88.21[:554][/main|/sub] -> повна RTSP-адреса
+static std::string dahuaUrl(const std::string& spec) {
+    const char* user = std::getenv("DAHUA_USER");
+    const char* pass = std::getenv("DAHUA_PASS");
+    if (!user || !pass)
+        throw std::runtime_error("Задайте змінні середовища DAHUA_USER і DAHUA_PASS (логін і пароль камер)");
+    std::string rest = spec.substr(6);  // після "dahua:"
+    int subtype = 1;                    // 1 = додатковий потік (легкий), 0 = основний
+    size_t slash = rest.find('/');
+    if (slash != std::string::npos) {
+        std::string st = rest.substr(slash + 1);
+        if (st == "main") subtype = 0;
+        else if (st != "sub") throw std::runtime_error("Невідомий потік у '" + spec + "' (допустимо /main або /sub)");
+        rest = rest.substr(0, slash);
+    }
+    std::string host = rest, port = "554";
+    size_t colon = rest.find(':');
+    if (colon != std::string::npos) { host = rest.substr(0, colon); port = rest.substr(colon + 1); }
+    return "rtsp://" + urlEncode(user) + ":" + urlEncode(pass) + "@" + host + ":" + port +
+           "/cam/realmonitor?channel=1&subtype=" + std::to_string(subtype);
+}
 
 class Camera {
 public:
@@ -153,7 +205,12 @@ public:
 
 protected:
     bool open() override {
-        if (spec_.rfind("gst:", 0) == 0) {
+        if (spec_.rfind("rtsp://", 0) == 0) {
+            // таймаути, щоб обрив камери не вішав потік назавжди
+            std::vector<int> params = {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                                       cv::CAP_PROP_READ_TIMEOUT_MSEC, 5000};
+            cap_.open(spec_, cv::CAP_FFMPEG, params);
+        } else if (spec_.rfind("gst:", 0) == 0) {
             cap_.open(spec_.substr(4), cv::CAP_GSTREAMER);
         } else if (!spec_.empty() && std::isdigit((unsigned char)spec_[0])) {
             cap_.open(std::stoi(spec_));
@@ -217,6 +274,7 @@ static std::unique_ptr<Camera> makeCamera(int idx, const std::string& spec, cons
     if (spec == "test") return std::make_unique<SyntheticCamera>(name, spec, o, false, idx);
     if (spec == "test:drop") return std::make_unique<SyntheticCamera>(name, spec, o, true, idx);
     if (spec.rfind("file:", 0) == 0) return std::make_unique<FileCamera>(name, spec, o);
+    if (spec.rfind("dahua:", 0) == 0) return std::make_unique<CaptureCamera>(name, dahuaUrl(spec), o);
     return std::make_unique<CaptureCamera>(name, spec, o);
 }
 
@@ -235,7 +293,7 @@ static cv::Mat buildGrid(std::vector<std::unique_ptr<Camera>>& cams, int tw, int
             cv::resize(frame, tile, {tw, th});
             char buf[64];
             std::snprintf(buf, sizeof buf, "%4.1f fps", c->fps());
-            status = c->name() + " " + buf + " [" + c->spec() + "]";
+            status = c->name() + " " + buf + " [" + displayName(c->spec()) + "]";
             color = {0, 255, 0};
         }
         cv::rectangle(tile, {0, 0, tw, 24}, cv::Scalar(0, 0, 0), cv::FILLED);
@@ -272,7 +330,18 @@ static bool parseArgs(int argc, char** argv, Options& o) {
         else if (a == "--headless") o.headless = true;
         else if (a == "--duration") o.duration = std::stod(next());
         else if (a == "--snapshot") o.snapshot = next();
+        else if (a == "--config") o.configFile = next();
         else { std::cerr << "Невідомий параметр: " << a << "\n"; return false; }
+    }
+    if (!o.configFile.empty()) {  // файл: по одному джерелу в рядку, # - коментар
+        std::ifstream in(o.configFile);
+        if (!in) { std::cerr << "Не вдалося відкрити " << o.configFile << "\n"; return false; }
+        std::string line;
+        while (std::getline(in, line)) {
+            size_t b = line.find_first_not_of(" \t\r"), e = line.find_last_not_of(" \t\r");
+            if (b == std::string::npos || line[b] == '#') continue;
+            o.sources.push_back(line.substr(b, e - b + 1));
+        }
     }
     if (virt > 0) o.sources.assign(virt, "test");
     if (o.sources.empty()) { std::cerr << "Вкажіть --sources або --virtual N\n"; return false; }
@@ -280,12 +349,23 @@ static bool parseArgs(int argc, char** argv, Options& o) {
 }
 
 int main(int argc, char** argv) {
+    // RTSP через TCP: стабільніше за UDP у завантаженій мережі
+#ifdef _WIN32
+    _putenv_s("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|analyzeduration;500000|probesize;500000");
+#else
+    setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|analyzeduration;500000|probesize;500000", 0);
+#endif
     Options o;
     if (!parseArgs(argc, argv, o)) return 1;
 
     int th = o.tileWidth * o.height / o.width;
     std::vector<std::unique_ptr<Camera>> cams;
-    for (size_t i = 0; i < o.sources.size(); ++i) cams.push_back(makeCamera((int)i, o.sources[i], o));
+    try {
+        for (size_t i = 0; i < o.sources.size(); ++i) cams.push_back(makeCamera((int)i, o.sources[i], o));
+    } catch (const std::exception& e) {
+        std::cerr << "Помилка: " << e.what() << "\n";
+        return 1;
+    }
     for (auto& c : cams) c->start();
 
     auto start = Clock::now(), lastPrint = start;
